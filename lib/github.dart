@@ -1,0 +1,139 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:archive/archive.dart';
+import 'package:http/http.dart' as http;
+
+class ApiError implements Exception {
+  ApiError(this.code, this.message);
+  final int code;
+  final String message;
+  @override
+  String toString() => switch (code) {
+        401 => 'التوكن غير صالح أو منتهي',
+        403 || 404 => 'رفض GitHub الطلب. تأكد من صلاحيتي repo و workflow ($message)',
+        _ => 'خطأ من GitHub ($code): $message',
+      };
+}
+
+class GitHub {
+  GitHub(this.token);
+  final String token;
+
+  Map<String, String> get _headers => {
+        'Authorization': 'Bearer $token',
+        'Accept': 'application/vnd.github+json',
+      };
+
+  Future<dynamic> call(String path, {String method = 'GET', Object? body}) async {
+    final req = http.Request(method, Uri.parse('https://api.github.com$path'))
+      ..headers.addAll(_headers);
+    if (body != null) req.body = jsonEncode(body);
+    final res = await http.Response.fromStream(
+        await req.send().timeout(const Duration(seconds: 90)));
+    final data = res.body.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode >= 300) {
+      throw ApiError(res.statusCode, data is Map ? '${data['message']}' : '');
+    }
+    return data;
+  }
+
+  /// GitHub يعيد توجيه التنزيلات لرابط خارجي؛ لا نرسل له التوكن.
+  Future<Uint8List> download(String path, [void Function(double)? progress]) async {
+    final client = http.Client();
+    try {
+      final first = http.Request('GET', Uri.parse('https://api.github.com$path'))
+        ..headers.addAll(_headers)
+        ..followRedirects = false;
+      var res = await client.send(first);
+      final location = res.headers['location'];
+      if (location != null) {
+        res = await client.send(http.Request('GET', Uri.parse(location)));
+      }
+      if (res.statusCode != 200) throw ApiError(res.statusCode, 'تعذّر التنزيل');
+      final out = BytesBuilder(copy: false);
+      await for (final chunk in res.stream.timeout(const Duration(seconds: 60))) {
+        out.add(chunk);
+        final total = res.contentLength ?? 0;
+        if (total > 0) progress?.call(out.length / total);
+      }
+      return out.takeBytes();
+    } finally {
+      client.close();
+    }
+  }
+
+  /// يقرأ الـ ZIP ويزيل المجلد الأب إن وُجد حتى يكون المشروع في الجذر.
+  static Map<String, List<int>> unzip(List<int> bytes) {
+    final files = <String, List<int>>{
+      for (final f in ZipDecoder().decodeBytes(bytes))
+        if (f.isFile && !f.name.startsWith('__MACOSX') && !f.name.endsWith('.DS_Store'))
+          f.name.replaceAll('\\', '/'): f.content as List<int>
+    };
+    const marker = '.github/workflows/';
+    final flow = files.keys.where((k) => k.contains(marker)).toList()
+      ..sort((a, b) => a.length.compareTo(b.length));
+    if (flow.isEmpty) {
+      throw const FormatException('لا يوجد ملف .github/workflows داخل الـ ZIP');
+    }
+    final root = flow.first.substring(0, flow.first.indexOf(marker));
+    return {
+      for (final e in files.entries)
+        if (e.key.startsWith(root)) e.key.substring(root.length): e.value
+    };
+  }
+
+  /// يرفع كل الملفات في commit واحد ويعيد (اسم المستودع، رقم الـ commit).
+  Future<(String, String)> push(String name, bool private,
+      Map<String, List<int>> files, void Function(String, double) progress) async {
+    progress('تجهيز المستودع…', 0);
+    final user = (await call('/user'))['login'];
+    dynamic repo;
+    try {
+      repo = await call('/user/repos',
+          method: 'POST', body: {'name': name, 'private': private, 'auto_init': true});
+    } on ApiError catch (e) {
+      if (e.code != 422) rethrow;
+      repo = await call('/repos/$user/$name');
+    }
+    final full = repo['full_name'] as String;
+    final ref = 'heads/${repo['default_branch']}';
+    dynamic head;
+    for (var i = 0; head == null; i++) {
+      try {
+        head = await call('/repos/$full/git/ref/$ref');
+      } on ApiError {
+        if (i == 5) rethrow;
+        await Future.delayed(const Duration(seconds: 2));
+      }
+    }
+    final tree = <Map<String, String>>[];
+    for (final e in files.entries) {
+      progress('رفع ${e.key}', tree.length / files.length);
+      final blob = await call('/repos/$full/git/blobs',
+          method: 'POST',
+          body: {'content': base64Encode(e.value), 'encoding': 'base64'});
+      tree.add({
+        'path': e.key,
+        'mode': e.key.endsWith('gradlew') || e.key.endsWith('.sh') ? '100755' : '100644',
+        'type': 'blob',
+        'sha': blob['sha'],
+      });
+    }
+    progress('حفظ الملفات…', 1);
+    final t = await call('/repos/$full/git/trees', method: 'POST', body: {'tree': tree});
+    final commit = await call('/repos/$full/git/commits', method: 'POST', body: {
+      'message': 'Build',
+      'tree': t['sha'],
+      'parents': [head['object']['sha']],
+    });
+    await call('/repos/$full/git/refs/$ref', method: 'PATCH', body: {'sha': commit['sha']});
+    return (full, commit['sha'] as String);
+  }
+}
+
+String friendly(Object e) => switch (e) {
+      SocketException() || http.ClientException() => 'لا يوجد اتصال بالإنترنت',
+      FormatException() => e.message,
+      _ => '$e',
+    };
