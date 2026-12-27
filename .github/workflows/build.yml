@@ -19,6 +19,7 @@ jobs:
           sed -i 's|android:icon="[^"]*"|android:icon="@drawable/forge_icon"|' $M
           mkdir -p android/app/src/main/res/drawable
           cp icon/forge_icon.xml android/app/src/main/res/drawable/
+          printf '%s\n' '-dontwarn com.google.errorprone.annotations.**' '-dontwarn javax.annotation.**' > android/app/proguard-rules.pro
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
