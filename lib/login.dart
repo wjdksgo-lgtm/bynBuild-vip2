@@ -1,3 +1,4 @@
+import 'i18n.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -52,7 +53,7 @@ class _LoginCardState extends State<LoginCard> {
       'state': state,
     });
     if (!await launchUrl(url, mode: LaunchMode.externalApplication) && mounted) {
-      setState(() => error = 'تعذّر فتح المتصفح');
+      setState(() => error = tr('تعذّر فتح المتصفح', 'Cannot open the browser'));
     }
   }
 
@@ -65,7 +66,7 @@ class _LoginCardState extends State<LoginCard> {
     final code = uri.queryParameters['code'];
     if (!mounted) return;
     if (code == null) {
-      setState(() => error = 'لم تتم الموافقة على الدخول');
+      setState(() => error = tr('لم تتم الموافقة على الدخول', 'Sign-in was not approved'));
       return;
     }
     setState(() => working = true);
@@ -79,10 +80,10 @@ class _LoginCardState extends State<LoginCard> {
           'code': code,
           'redirect_uri': _redirect,
         },
-      ).timeout(const Duration(seconds: 30));
+      ).timeout(Duration(seconds: 30));
       final data = jsonDecode(res.body) as Map;
       final token = data['access_token'];
-      if (token == null) throw FormatException('فشل الدخول: ${data['error']}');
+      if (token == null) throw FormatException(tr('فشل الدخول: ${data['error']}', "Sign-in failed: ${data['error']}"));
       await widget.onToken(token as String);
     } catch (e) {
       if (mounted) setState(() => error = friendly(e));
@@ -93,41 +94,41 @@ class _LoginCardState extends State<LoginCard> {
   @override
   Widget build(BuildContext context) => Card(
         child: Padding(
-          padding: const EdgeInsets.all(20),
+          padding: EdgeInsets.all(20),
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            const Brand(),
-            const Text('سجّل الدخول بحسابك في GitHub لرفع مشاريعك ومتابعة البناء من هاتفك.',
+            Brand(),
+            Text(tr('سجّل الدخول بحسابك في GitHub لرفع مشاريعك ومتابعة البناء من هاتفك.', 'Sign in to GitHub to upload projects and follow builds from your phone.'),
                 textAlign: TextAlign.center),
-            const SizedBox(height: 20),
-            if (working) const LinearProgressIndicator(),
+            SizedBox(height: 20),
+            if (working) LinearProgressIndicator(),
             if (tokenMode) ...[
               TextField(
                   controller: field,
                   obscureText: true,
                   textDirection: TextDirection.ltr,
-                  decoration: const InputDecoration(labelText: 'التوكن (repo و workflow)')),
-              const SizedBox(height: 12),
+                  decoration: InputDecoration(labelText: tr('التوكن (repo و workflow)', 'Token (repo and workflow)'))),
+              SizedBox(height: 12),
               FilledButton(
                   onPressed: widget.busy ? null : () => widget.onToken(field.text.trim()),
-                  child: const Text('دخول')),
+                  child: Text(tr('دخول', 'Sign in'))),
               TextButton(
                   onPressed: () => setState(() => tokenMode = false),
-                  child: const Text('رجوع')),
+                  child: Text(tr('رجوع', 'Back'))),
             ] else ...[
               FilledButton.icon(
                   onPressed: widget.busy || working ? null : githubLogin,
-                  icon: const Icon(Icons.login),
-                  label: const Text('تسجيل الدخول بجيت هاب')),
-              const SizedBox(height: 10),
+                  icon: Icon(Icons.login),
+                  label: Text(tr('تسجيل الدخول بجيت هاب', 'Sign in with GitHub'))),
+              SizedBox(height: 10),
               OutlinedButton.icon(
                   onPressed: widget.busy || working
                       ? null
                       : () => setState(() => tokenMode = true),
-                  icon: const Icon(Icons.key),
-                  label: const Text('الدخول بالتوكن (بديل)')),
+                  icon: Icon(Icons.key),
+                  label: Text(tr('الدخول بالتوكن (بديل)', 'Use a token instead'))),
             ],
             if (error != null)
-              Text(error!, style: const TextStyle(color: Colors.redAccent)),
+              Text(error!, style: TextStyle(color: Colors.redAccent)),
           ]),
         ),
       );

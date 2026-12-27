@@ -3,7 +3,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 const appName = '𝐴𝐿𝑀𝐴𝐾𝑆𝐸𝐾𝐸';
 const store = FlutterSecureStorage();
-const _gold = Color(0xFFFFB02E);
+const _glow = Color(0xFF4F8CFF);
 
 class Brand extends StatefulWidget {
   const Brand({super.key});
@@ -38,8 +38,8 @@ class _BrandState extends State<Brand> with SingleTickerProviderStateMixin {
               child: Text(appName,
                   textDirection: TextDirection.ltr,
                   style: TextStyle(fontSize: 34, color: Colors.white, shadows: [
-                    Shadow(color: _gold, blurRadius: 8 + 16 * glow.value),
-                    Shadow(color: _gold, blurRadius: 24 * glow.value),
+                    Shadow(color: _glow, blurRadius: 8 + 16 * glow.value),
+                    Shadow(color: _glow, blurRadius: 24 * glow.value),
                   ])),
             ),
           ]),
@@ -55,11 +55,11 @@ class _Building extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.scale(size.width / 220, size.height / 160);
     final line = Paint()
-      ..color = _gold
+      ..color = _glow
       ..style = PaintingStyle.stroke
       ..strokeWidth = 3;
     final halo = Paint()
-      ..color = _gold.withOpacity(0.3 + 0.5 * t)
+      ..color = _glow.withOpacity(0.3 + 0.5 * t)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 8
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8);

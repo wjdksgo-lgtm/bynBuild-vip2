@@ -1,3 +1,4 @@
+import 'i18n.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -10,9 +11,9 @@ class ApiError implements Exception {
   final String message;
   @override
   String toString() => switch (code) {
-        401 => 'التوكن غير صالح أو منتهي',
-        403 || 404 => 'رفض GitHub الطلب. تأكد من صلاحيتي repo و workflow ($message)',
-        _ => 'خطأ من GitHub ($code): $message',
+        401 => tr('التوكن غير صالح أو منتهي', 'Invalid or expired token'),
+        403 || 404 => tr('رفض GitHub الطلب. تأكد من صلاحيتي repo و workflow ($message)', 'GitHub refused. Check repo and workflow scopes ($message)'),
+        _ => tr('خطأ من GitHub ($code): $message', 'GitHub error ($code): $message'),
       };
 }
 
@@ -30,7 +31,7 @@ class GitHub {
       ..headers.addAll(_headers);
     if (body != null) req.body = jsonEncode(body);
     final res = await http.Response.fromStream(
-        await req.send().timeout(const Duration(seconds: 90)));
+        await req.send().timeout(Duration(seconds: 90)));
     final data = res.body.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
     if (res.statusCode >= 300) {
       throw ApiError(res.statusCode, data is Map ? '${data['message']}' : '');
@@ -50,9 +51,9 @@ class GitHub {
       if (location != null) {
         res = await client.send(http.Request('GET', Uri.parse(location)));
       }
-      if (res.statusCode != 200) throw ApiError(res.statusCode, 'تعذّر التنزيل');
+      if (res.statusCode != 200) throw ApiError(res.statusCode, tr('تعذّر التنزيل', 'Download failed'));
       final out = BytesBuilder(copy: false);
-      await for (final chunk in res.stream.timeout(const Duration(seconds: 60))) {
+      await for (final chunk in res.stream.timeout(Duration(seconds: 60))) {
         out.add(chunk);
         final total = res.contentLength ?? 0;
         if (total > 0) progress?.call(out.length / total);
@@ -64,17 +65,18 @@ class GitHub {
   }
 
   /// يقرأ الـ ZIP ويزيل المجلد الأب إن وُجد حتى يكون المشروع في الجذر.
-  static Map<String, List<int>> unzip(List<int> bytes) {
+  static Map<String, List<int>> unzip(List<int> bytes, {bool patch = false}) {
     final files = <String, List<int>>{
       for (final f in ZipDecoder().decodeBytes(bytes))
         if (f.isFile && !f.name.startsWith('__MACOSX') && !f.name.endsWith('.DS_Store'))
           f.name.replaceAll('\\', '/'): f.content as List<int>
     };
+    if (patch) return files;
     const marker = '.github/workflows/';
     final flow = files.keys.where((k) => k.contains(marker)).toList()
       ..sort((a, b) => a.length.compareTo(b.length));
     if (flow.isEmpty) {
-      throw const FormatException('لا يوجد ملف .github/workflows داخل الـ ZIP');
+      throw FormatException(tr('لا يوجد ملف .github/workflows داخل الـ ZIP', 'The ZIP has no .github/workflows file'));
     }
     final root = flow.first.substring(0, flow.first.indexOf(marker));
     return {
@@ -85,16 +87,21 @@ class GitHub {
 
   /// يرفع كل الملفات في commit واحد ويعيد (اسم المستودع، رقم الـ commit).
   Future<(String, String)> push(String name, bool private,
-      Map<String, List<int>> files, void Function(String, double) progress) async {
-    progress('تجهيز المستودع…', 0);
-    final user = (await call('/user'))['login'];
+      Map<String, List<int>> files, void Function(String, double) progress,
+      {String? patchRepo}) async {
+    progress(tr('تجهيز المستودع…', 'Preparing repository…'), 0);
     dynamic repo;
+    if (patchRepo != null) {
+      repo = await call('/repos/$patchRepo');
+    } else {
+    final user = (await call('/user'))['login'];
     try {
       repo = await call('/user/repos',
           method: 'POST', body: {'name': name, 'private': private, 'auto_init': true});
     } on ApiError catch (e) {
       if (e.code != 422) rethrow;
       repo = await call('/repos/$user/$name');
+    }
     }
     final full = repo['full_name'] as String;
     final ref = 'heads/${repo['default_branch']}';
@@ -104,12 +111,26 @@ class GitHub {
         head = await call('/repos/$full/git/ref/$ref');
       } on ApiError {
         if (i == 5) rethrow;
-        await Future.delayed(const Duration(seconds: 2));
+        await Future.delayed(Duration(seconds: 2));
+      }
+    }
+    // عند رفع التعديل فقط نُبقي باقي ملفات المستودع كما هي.
+    String? base;
+    if (patchRepo != null) {
+      final last = await call('/repos/$full/git/commits/${head['object']['sha']}');
+      base = last['tree']['sha'];
+      final root = (await call('/repos/$full/git/trees/$base'))['tree'] as List;
+      // نزيل المجلد الأب من الـ ZIP إذا لم يكن مجلدًا موجودًا في المشروع.
+      final top = files.keys.first.split('/').first;
+      if (files.keys.every((k) => k.startsWith('$top/')) &&
+          !root.any((e) => e['path'] == top) &&
+          !['lib', '.github', 'android', 'app', 'assets', 'icon', 'src'].contains(top)) {
+        files = {for (final e in files.entries) e.key.substring(top.length + 1): e.value};
       }
     }
     final tree = <Map<String, String>>[];
     for (final e in files.entries) {
-      progress('رفع ${e.key}', tree.length / files.length);
+      progress(tr('رفع ${e.key}', 'Uploading ${e.key}'), tree.length / files.length);
       final blob = await call('/repos/$full/git/blobs',
           method: 'POST',
           body: {'content': base64Encode(e.value), 'encoding': 'base64'});
@@ -120,8 +141,8 @@ class GitHub {
         'sha': blob['sha'],
       });
     }
-    progress('حفظ الملفات…', 1);
-    final t = await call('/repos/$full/git/trees', method: 'POST', body: {'tree': tree});
+    progress(tr('حفظ الملفات…', 'Saving files…'), 1);
+    final t = await call('/repos/$full/git/trees', method: 'POST', body: {if (base != null) 'base_tree': base, 'tree': tree});
     final commit = await call('/repos/$full/git/commits', method: 'POST', body: {
       'message': 'Build',
       'tree': t['sha'],
@@ -133,7 +154,7 @@ class GitHub {
 }
 
 String friendly(Object e) => switch (e) {
-      SocketException() || http.ClientException() => 'لا يوجد اتصال بالإنترنت',
+      SocketException() || http.ClientException() => tr('لا يوجد اتصال بالإنترنت', 'No internet connection'),
       FormatException() => e.message,
       _ => '$e',
     };
