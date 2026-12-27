@@ -1,32 +1,36 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17'}
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: subosito/flutter-action@v2
-        with: {flutter-version: '3.24.5', channel: stable, cache: true}
+        with:
+          channel: stable
+          flutter-version: "3.35.7"
+          cache: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
       - name: Generate Android project
         run: |
-          flutter create --platforms=android --org com.forge --project-name apk_forge .
+          flutter create --platforms=android --project-name almakseke --org com.almakseke .
           rm -rf test
           M=android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:label="almakseke"/android:label="ALMAKSEKE"/' $M
           sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <application|' $M
-          sed -i 's|android:label="[^"]*"|android:label="𝐴𝐿𝑀𝐴𝐾𝑆𝐸𝐾𝐸"|' $M
-          sed -i 's|android:icon="[^"]*"|android:icon="@drawable/forge_icon"|' $M
-          sed -i 's|android:launchMode="singleTop"|android:launchMode="singleTask"|' $M
-          sed -i 's|</activity>|    <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="almakseke" android:host="login"/></intent-filter>\n        </activity>|' $M
-          grep -q 'android:scheme="almakseke"' $M
-          mkdir -p android/app/src/main/res/drawable
-          cp icon/forge_icon.xml android/app/src/main/res/drawable/
-          printf '%s\n' '-dontwarn com.google.errorprone.annotations.**' '-dontwarn javax.annotation.**' > android/app/proguard-rules.pro
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
-          name: apk-forge
+          name: apk
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
