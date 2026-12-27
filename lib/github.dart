@@ -39,6 +39,58 @@ class GitHub {
     return data;
   }
 
+  /// قائمة مستودعات المستخدم.
+  Future<List> repos() async =>
+      (await call('/user/repos?sort=pushed&per_page=100&affiliation=owner,collaborator')) as List;
+
+  /// معلومات مستودع واحد.
+  Future<Map> repoInfo(String full) async => (await call('/repos/$full')) as Map;
+
+  /// شجرة المستودع كاملة (ملفات فقط) من الفرع.
+  Future<List> tree(String full, String branch) async {
+    final data = await call('/repos/$full/git/trees/$branch?recursive=1') as Map;
+    return (data['tree'] as List?) ?? [];
+  }
+
+  /// نص ملف.
+  Future<String> fileText(String full, String path) async {
+    final data = await call('/repos/$full/contents/$path');
+    if (data is Map && data['content'] is String) {
+      return utf8.decode(base64Decode(('${data['content']}').replaceAll('\n', '')),
+          allowMalformed: true);
+    }
+    return '';
+  }
+
+  /// إنشاء أو تعديل ملف.
+  Future<void> putFile(String full, String path, String content, {String? message}) =>
+      call('/repos/$full/contents/$path',
+          method: 'PUT',
+          body: {
+            'message': message ?? 'Update $path',
+            'content': base64Encode(utf8.encode(content)),
+          });
+
+  /// حذف ملف.
+  Future<void> deleteFile(String full, String path, String sha) =>
+      call('/repos/$full/contents/$path',
+          method: 'DELETE', body: {'message': 'Delete $path', 'sha': sha});
+
+  /// تشغيلات الـ workflow.
+  Future<List> runs(String full, {int limit = 10}) async {
+    final data = await call('/repos/$full/actions/runs?per_page=$limit') as Map;
+    return (data['workflow_runs'] as List?) ?? [];
+  }
+
+  /// خطوات تشغيل واحد.
+  Future<List> steps(String full, Object runId) async {
+    final data = await call('/repos/$full/actions/runs/$runId/jobs') as Map;
+    final jobs = (data['jobs'] as List?) ?? const [];
+    return [
+      for (final j in jobs) ...((j['steps'] as List?) ?? const []),
+    ];
+  }
+
   /// GitHub يعيد توجيه التنزيلات لرابط خارجي؛ لا نرسل له التوكن.
   Future<Uint8List> download(String path, [void Function(double)? progress]) async {
     final client = http.Client();
