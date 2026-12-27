@@ -42,7 +42,7 @@ class _HomeState extends State<Home> {
   Map<String, List<int>>? files;
   Map? run;
   List steps = [];
-  bool busy = false, private = true, polling = false;
+  bool busy = false, private = true, polling = false, fullLog = false;
   double? progress;
   String status = '';
   Timer? timer;
@@ -141,7 +141,8 @@ class _HomeState extends State<Home> {
             progress = p;
           });
         });
-        (repo, sha) = result;
+        repo = result.$1;
+        sha = result.$2;
         await store.write(key: 'repo', value: repo);
         await store.write(key: 'sha', value: sha);
         run = null;
@@ -173,7 +174,10 @@ class _HomeState extends State<Home> {
             steps = [for (final j in jobs) ...j['steps'] ?? []];
             error = null;
           });
-          if (r['status'] == 'completed') timer?.cancel();
+          if (r['status'] == 'completed') {
+            timer?.cancel();
+            if (r['conclusion'] == 'failure' && log == null) loadLog();
+          }
         }
       }
     } catch (e) {
@@ -224,11 +228,72 @@ class _HomeState extends State<Home> {
         final text = utf8.decode(
             await gh!.download('/repos/$repo/actions/jobs/${job['id']}/logs'),
             allowMalformed: true);
-        final lines = text.split('\n');
-        final last = lines.lastIndexWhere((l) => l.contains('##[error]'));
-        final end = last < 0 ? lines.length : last + 1;
-        log = lines.sublist(end > 80 ? end - 80 : 0, end).join('\n');
+        // نزيل التوقيت من بداية كل سطر.
+        log = text.replaceAll(RegExp(r'^\S+Z ', multiLine: true), '').replaceAll('\r', '');
+        fullLog = false;
       });
+
+  /// يبدأ قبل أول خطأ ترجمة، وإلا فآخر 80 سطرًا قبل نهاية الفشل.
+  String get excerpt {
+    final lines = log!.split('\n');
+    final last = lines.lastIndexWhere((l) => l.contains('##[error]'));
+    final end = last < 0 ? lines.length : last + 1;
+    final first = lines.indexWhere(
+        (l) => RegExp(r'(\.(dart|kt|java|xml):\d+.*[Ee]rror|^e: |What went wrong)').hasMatch(l));
+    var start = first >= 0 && first < end ? first - 3 : end - 80;
+    if (start < 0) start = 0;
+    return lines.sublist(start, end > start + 120 ? start + 120 : end).join('\n');
+  }
+
+  List<Widget> errorView() {
+    final failed = steps.where((s) => s['conclusion'] == 'failure');
+    final text = fullLog ? log! : excerpt;
+    final lines = text.split('\n');
+    return [
+      if (failed.isNotEmpty)
+        Text('الخطوة الفاشلة: ${failed.first['name']}',
+            style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
+      Container(
+        height: 320,
+        padding: const EdgeInsets.all(10),
+        decoration:
+            BoxDecoration(color: Colors.black, borderRadius: BorderRadius.circular(12)),
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: SelectionArea(
+            child: ListView.builder(
+                key: ValueKey(fullLog),
+                itemCount: lines.length,
+                itemBuilder: (_, i) => Text(lines[i],
+                    style: const TextStyle(
+                        color: Colors.white, fontFamily: 'monospace', fontSize: 11))),
+          ),
+        ),
+      ),
+      Row(children: [
+        Expanded(
+            child: OutlinedButton.icon(
+                onPressed: () async {
+                  // الحافظة لا تتحمل النصوص الضخمة.
+                  final copy =
+                      text.length > 100000 ? text.substring(text.length - 100000) : text;
+                  await Clipboard.setData(ClipboardData(text: copy));
+                  if (mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(const SnackBar(content: Text('تم نسخ الخطأ')));
+                  }
+                },
+                icon: const Icon(Icons.copy),
+                label: const Text('نسخ الخطأ'))),
+        const SizedBox(width: 8),
+        Expanded(
+            child: OutlinedButton.icon(
+                onPressed: () => setState(() => fullLog = !fullLog),
+                icon: const Icon(Icons.article_outlined),
+                label: Text(fullLog ? 'الخطأ فقط' : 'اللوج كاملًا'))),
+      ]),
+    ];
+  }
 
   Widget box(List<Widget> children) => Card(
         margin: const EdgeInsets.only(bottom: 12),
@@ -312,18 +377,10 @@ class _HomeState extends State<Home> {
             OutlinedButton(
                 onPressed: busy ? null : () => action('rerun'),
                 child: const Text('إعادة البناء')),
-          if (done && !ok)
+          if (done && !ok && log == null)
             OutlinedButton(onPressed: busy ? null : loadLog, child: const Text('عرض الخطأ')),
           TextButton(onPressed: watch, child: const Text('تحديث')),
-          if (log != null) ...[
-            OutlinedButton.icon(
-                onPressed: () => Clipboard.setData(ClipboardData(text: log!)),
-                icon: const Icon(Icons.copy),
-                label: const Text('نسخ الخطأ')),
-            SelectableText(log!,
-                textDirection: TextDirection.ltr,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
-          ],
+          if (log != null) ...errorView(),
         ]),
     ];
   }
