@@ -4,12 +4,14 @@ import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'brand.dart';
 import 'github.dart';
 import 'i18n.dart';
 import 'theme.dart';
@@ -41,6 +43,25 @@ class _Entry {
   bool get isDir => file == null;
 }
 
+/// آخر حالة معروفة لكل مشروع: تفتح الشاشة فورًا ثم تتحدث في الخلفية.
+class _RunCache {
+  static final Map<String, Map<String, dynamic>> _memory = {};
+
+  static Map<String, dynamic>? memory(String repo) => _memory[repo];
+
+  static void save(String repo, Map<String, dynamic> data) => _memory[repo] = data;
+}
+
+/// يفك الـ ZIP خارج الواجهة حتى لا يتجمد التطبيق.
+Uint8List? _apkFromZip(Uint8List bytes) {
+  for (final f in ZipDecoder().decodeBytes(bytes)) {
+    if (f.isFile && f.name.toLowerCase().endsWith('.apk')) {
+      return Uint8List.fromList(f.content as List<int>);
+    }
+  }
+  return null;
+}
+
 class ProjectPage extends StatefulWidget {
   const ProjectPage({
     super.key,
@@ -61,34 +82,50 @@ class ProjectPage extends StatefulWidget {
   State<ProjectPage> createState() => _ProjectPageState();
 }
 
-class _ProjectPageState extends State<ProjectPage> {
+class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   late String branch;
   late bool isPrivate;
   DateTime? pushedAt;
 
   int tab = 0;
 
-  // حالة البناء
+  // ---- حالة التشغيل ----
   Map? run;
-  int? selected;
-  List history = [];
   List steps = [];
-  bool polling = false;
-  bool busy = false;
-  String? error;
-  String? status;
-  String? log;
-  bool fullLog = false;
-  double? progress;
-  Timer? timer;
+  List history = [];
+  int? selectedRun;
+  bool _loading = true;
+  bool _polling = false;
+  bool _refreshing = false;
+  bool _visible = true;
+  bool _awaitingRun = false;
+  DateTime? _dispatchedAt;
+  String? _pollError;
+  String? _notice;
+  int _pollTicks = 0;
+  int _failures = 0;
+  String? _busyAction;
+  String? _savedStage;
+  Timer? _pollTimer;
+  Timer? _ticker;
+  final _clock = ValueNotifier<DateTime>(DateTime.now());
 
-  // حالة الملفات
+  // ---- التنزيل والتثبيت ----
+  bool _installing = false;
+  double? _download;
+
+  // ---- السجل ----
+  String? _log;
+  bool _fullLog = false;
+
+  // ---- الملفات ----
   List<_Node> nodes = [];
   bool filesLoading = true;
   String filesError = '';
   String dir = '';
   String fileQuery = '';
   final fileSearch = TextEditingController();
+  bool _zipping = false;
 
   String get name => widget.repo.split('/').last;
 
@@ -98,44 +135,76 @@ class _ProjectPageState extends State<ProjectPage> {
     branch = widget.branch ?? 'main';
     isPrivate = widget.isPrivate;
     pushedAt = widget.pushedAt;
-    bootstrap();
-    timer = Timer.periodic(const Duration(seconds: 8), (_) {
-      if (!mounted) return;
-      if (run?['status'] != 'completed') poll();
-    });
+    WidgetsBinding.instance.addObserver(this);
+    final cached = _RunCache.memory(widget.repo);
+    if (cached != null) _applySnapshot(cached, persist: false);
+    _restoreSnapshot();
+    if (widget.branch == null) unawaited(loadRepo());
+    _poll(initial: true);
+    loadFiles();
   }
 
   @override
   void dispose() {
-    timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _pollTimer?.cancel();
+    _ticker?.cancel();
+    _clock.dispose();
     fileSearch.dispose();
     super.dispose();
   }
 
-  Future<void> bootstrap() async {
-    await loadRepo();
-    await poll();
-    await loadFiles();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _visible = state == AppLifecycleState.resumed;
+    if (!_visible) {
+      _pollTimer?.cancel();
+      _stopTicker();
+    } else if (mounted) {
+      _poll();
+    }
   }
 
-  Future<void> guard(Future<void> Function() task) async {
+  // ---------- التشغيل ----------
+
+  void _applySnapshot(Map<String, dynamic> data, {bool persist = true}) {
+    final r = data['run'];
     if (!mounted) return;
     setState(() {
-      busy = true;
-      error = null;
+      run = r is Map ? r : null;
+      steps = (data['steps'] as List?) ?? const [];
+      history = (data['history'] as List?) ?? const [];
+      _loading = false;
     });
+    if (persist) _persist();
+  }
+
+  Future<void> _restoreSnapshot() async {
+    if (run != null) return;
     try {
-      await task();
-    } catch (e) {
-      if (mounted) setState(() => error = friendly(e));
+      final raw = await store.read(key: 'run_${widget.repo}');
+      if (raw == null || !mounted || run != null) return;
+      final data = jsonDecode(raw);
+      if (data is Map<String, dynamic>) _applySnapshot(data);
+    } catch (_) {
+      // لا شيء محفوظ أو تلف؛ نتجاهل بهدوء.
     }
-    if (mounted) {
-      setState(() {
-        busy = false;
-        status = null;
-        progress = null;
-      });
-    }
+  }
+
+  void _persist() {
+    final stage = _stageOf(run);
+    if (stage == _savedStage) return;
+    _savedStage = stage;
+    final data = <String, dynamic>{
+      'run': run,
+      'steps': steps,
+      'history': history,
+      'at': DateTime.now().toIso8601String(),
+    };
+    _RunCache.save(widget.repo, data);
+    store
+        .write(key: 'run_${widget.repo}', value: jsonEncode(data))
+        .catchError((Object _) {});
   }
 
   Future<void> loadRepo() async {
@@ -147,61 +216,259 @@ class _ProjectPageState extends State<ProjectPage> {
         isPrivate = data['private'] == true;
         pushedAt = DateTime.tryParse('${data['pushed_at']}') ?? pushedAt;
       });
-    } catch (e) {
-      if (mounted) setState(() => error = friendly(e));
+    } catch (_) {
+      // الاسم والفرع المحفوظان يكفيان للعرض.
     }
   }
 
-  Future<void> poll() async {
-    if (polling) return;
-    polling = true;
+  /// تحديث واحد. لا يمنع الواجهة أبدًا.
+  Future<void> _poll({bool manual = false, bool initial = false}) async {
+    if (_polling) return;
+    _polling = true;
+    _pollTimer?.cancel();
+    if (manual && mounted) setState(() => _refreshing = true);
     try {
       final runs = await widget.gh.runs(widget.repo);
       if (!mounted) return;
+      final changed = _absorb(runs);
       setState(() {
-        history = runs;
-        error = null;
+        _pollError = null;
+        _loading = false;
       });
-      if (runs.isEmpty) {
-        if (mounted) {
-          setState(() {
-            run = null;
-            steps = [];
-          });
-        }
-        return;
-      }
-      final dynamic current = selected == null
-          ? runs.first
-          : runs.firstWhere((r) => r['id'] == selected,
-              orElse: () => runs.first);
-      final changed = current['id'] != run?['id'] ||
-          current['status'] != run?['status'] ||
-          current['conclusion'] != run?['conclusion'];
-      if (changed) {
-        final list = await widget.gh.steps(widget.repo, current['id']);
-        if (!mounted) return;
-        setState(() {
-          run = current as Map;
-          steps = list;
-        });
-        if (current['conclusion'] == 'failure' && log == null) {
-          await loadLog();
-        }
-      }
+      if (changed || initial || steps.isEmpty) await _loadSteps();
+      _failures = 0;
+      _afterPoll();
     } catch (e) {
-      if (mounted) setState(() => error = friendly(e));
+      if (!mounted) return;
+      _failures++;
+      setState(() {
+        _loading = false;
+        _pollError = friendly(e);
+      });
+      _afterPoll();
     } finally {
-      polling = false;
+      _polling = false;
+      if (mounted) setState(() => _refreshing = false);
     }
   }
 
-  Future<void> loadLog() async {
+  /// يدمج قائمة التشغيلات ويعيد true إذا تغيّر التشغيل المعروض.
+  bool _absorb(List runs) {
+    if (runs.isEmpty) {
+      final had = run != null;
+      if (mounted) {
+        setState(() {
+          run = null;
+          steps = [];
+          history = [];
+        });
+      }
+      return had;
+    }
+    dynamic current;
+    if (selectedRun != null) {
+      for (final r in runs) {
+        if (r['id'] == selectedRun) {
+          current = r;
+          break;
+        }
+      }
+      if (current == null) {
+        selectedRun = null;
+        _notice = tr('التشغيلة المحددة لم تعد موجودة، عرضنا آخر تشغيلة.',
+            'That run is gone, showing the latest one.');
+      }
+    }
+    current ??= runs.first;
+    final changed = current['id'] != run?['id'] ||
+        current['status'] != run?['status'] ||
+        current['conclusion'] != run?['conclusion'];
+    if (mounted) {
+      setState(() {
+        history = runs;
+        run = current as Map;
+      });
+    }
+    return changed;
+  }
+
+  Future<void> _loadSteps() async {
+    final current = run;
+    if (current == null) return;
+    try {
+      final list = await widget.gh.steps(widget.repo, current['id']);
+      if (!mounted) return;
+      setState(() => steps = list);
+      if (_stageOf(current) == 'failed' && _log == null) {
+        unawaited(_loadLog());
+      }
+    } catch (_) {
+      // الخطوات تكمّل في المحاولة التالية.
+    }
+  }
+
+  void _afterPoll() {
+    _pollTicks++;
+    final stage = _stageOf(run);
+    final active = _awaitingRun || stage == 'queued' || stage == 'building';
+    if (!active) {
+      _pollTimer?.cancel();
+      _stopTicker();
+      _persist();
+      return;
+    }
+    if (_awaitingRun &&
+        stage != 'none' &&
+        stage != 'success' &&
+        stage != 'failed') {
+      _awaitingRun = false;
+    }
+    final dispatched = _dispatchedAt;
+    if (_awaitingRun &&
+        dispatched != null &&
+        DateTime.now().difference(dispatched) > const Duration(minutes: 3)) {
+      _awaitingRun = false;
+      _notice = tr('لم يظهر تشغيل جديد بعد الطلب. اسحب للتحديث أو أعد المحاولة.',
+          'No new run appeared yet. Pull to refresh or try again.');
+    }
+    _startTicker();
+    _scheduleNext();
+  }
+
+  void _scheduleNext() {
+    const ladder = [3, 5, 8, 12, 20, 30];
+    var seconds =
+        ladder[_pollTicks < ladder.length ? _pollTicks : ladder.length - 1];
+    if (_failures > 0) {
+      seconds = 5 * _failures;
+      if (seconds > 60) seconds = 60;
+    }
+    _pollTimer?.cancel();
+    _pollTimer = Timer(Duration(seconds: seconds), _tick);
+  }
+
+  void _tick() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    final visible = _visible && (route == null || route.isCurrent);
+    if (!visible) {
+      _pollTimer = Timer(const Duration(seconds: 5), _tick);
+      return;
+    }
+    _poll();
+  }
+
+  void _startTicker() {
+    if (_ticker != null) return;
+    _clock.value = DateTime.now();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      _clock.value = DateTime.now();
+    });
+  }
+
+  void _stopTicker() {
+    _ticker?.cancel();
+    _ticker = null;
+  }
+
+  String _stageOf(Map? r) {
+    if (r == null) return 'none';
+    final status = '${r['status']}';
+    final conclusion = '${r['conclusion']}';
+    if (status == 'completed') {
+      if (conclusion == 'success') return 'success';
+      if (conclusion == 'cancelled') return 'cancelled';
+      return 'failed';
+    }
+    if (status == 'in_progress') return 'building';
+    return 'queued';
+  }
+
+  String _stageLabel(String stage) {
+    if (stage == 'none' && _loading) return tr('جارٍ التحميل…', 'Loading…');
+    if (stage == 'none' && _pollError != null) {
+      return tr('تعذّر التحميل', 'Could not load');
+    }
+    return _plainStageLabel(stage);
+  }
+
+  String _plainStageLabel(String stage) => switch (stage) {
+        'queued' => tr('في الانتظار', 'Queued'),
+        'building' => tr('جارٍ البناء', 'Building'),
+        'success' => tr('نجح', 'Succeeded'),
+        'failed' => tr('فشل', 'Failed'),
+        'cancelled' => tr('أُلغي', 'Cancelled'),
+        _ => tr('لا يوجد بناء بعد', 'No build yet'),
+      };
+
+  Color _stageColor(String stage) => switch (stage) {
+        'queued' => const Color(0xFF9FB0CC),
+        'building' => accent,
+        'success' => successColor,
+        'failed' => dangerColor,
+        'cancelled' => mutedColor,
+        _ => mutedColor,
+      };
+
+  IconData _stageIcon(String stage) => switch (stage) {
+        'queued' => Icons.schedule,
+        'building' => Icons.sync,
+        'success' => Icons.check_circle,
+        'failed' => Icons.error_outline,
+        'cancelled' => Icons.remove_circle_outline,
+        _ => Icons.hourglass_empty,
+      };
+
+  DateTime? _startedAt(Map? r) => r == null
+      ? null
+      : DateTime.tryParse('${r['run_started_at'] ?? r['created_at']}');
+
+  Duration _duration(Map? r) {
+    final start = _startedAt(r);
+    if (start == null) return Duration.zero;
+    final end = r?['status'] == 'completed'
+        ? (DateTime.tryParse('${r?['updated_at']}') ?? DateTime.now())
+        : DateTime.now();
+    final d = end.difference(start);
+    return d.isNegative ? Duration.zero : d;
+  }
+
+  String _clockText(Duration d) {
+    final m = (d.inMinutes % 60).toString().padLeft(2, '0');
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return d.inHours > 0 ? '${d.inHours}:$m:$s' : '$m:$s';
+  }
+
+  String _spell(Duration d) {
+    if (d.inSeconds < 60) return tr('${d.inSeconds} ثانية', '${d.inSeconds}s');
+    if (d.inMinutes < 60) {
+      final rest = d.inSeconds % 60;
+      return rest == 0
+          ? tr('${d.inMinutes} دقيقة', '${d.inMinutes}m')
+          : tr('${d.inMinutes} دقيقة $rest ثانية', '${d.inMinutes}m ${rest}s');
+    }
+    final rest = d.inMinutes % 60;
+    return rest == 0
+        ? tr('${d.inHours} ساعة', '${d.inHours}h')
+        : tr('${d.inHours} ساعة $rest دقيقة', '${d.inHours}h ${rest}m');
+  }
+
+  int get _stepsDone => steps.where((s) => s['status'] == 'completed').length;
+
+  Map? get _currentStep {
+    for (final s in steps) {
+      if (s['status'] == 'in_progress') return s as Map;
+    }
+    return null;
+  }
+
+  Future<void> _loadLog() async {
     final current = run;
     if (current == null) return;
     try {
       final data = await widget.gh
-          .call('/repos/${widget.repo}/actions/runs/${current['id']}/jobs') as Map;
+          .call('/repos/${widget.repo}/actions/runs/${current['id']}/jobs')
+          as Map;
       final jobs = (data['jobs'] as List?) ?? const [];
       dynamic failed;
       for (final j in jobs) {
@@ -211,7 +478,7 @@ class _ProjectPageState extends State<ProjectPage> {
         }
       }
       if (failed == null) {
-        if (mounted) setState(() => error = tr('لا يوجد سجل خطأ', 'No error log'));
+        if (mounted) _toast(tr('لا يوجد سجل خطأ', 'No error log'), error: true);
         return;
       }
       final bytes = await widget.gh
@@ -222,17 +489,16 @@ class _ProjectPageState extends State<ProjectPage> {
           .replaceAll('\r', '');
       if (!mounted) return;
       setState(() {
-        log = text;
-        fullLog = false;
+        _log = text;
+        _fullLog = false;
       });
     } catch (e) {
-      if (mounted) setState(() => error = friendly(e));
+      if (mounted) _toast(friendly(e), error: true);
     }
   }
 
-  /// يبدأ قبل أول خطأ ترجمة، وإلا فآخر 80 سطرًا قبل نهاية الفشل.
-  String get excerpt {
-    final lines = (log ?? '').split('\n');
+  String get _excerpt {
+    final lines = (_log ?? '').split('\n');
     final last = lines.lastIndexWhere((l) => l.contains('##[error]'));
     final end = last < 0 ? lines.length : last + 1;
     final first = lines.indexWhere((l) => RegExp(
@@ -243,57 +509,90 @@ class _ProjectPageState extends State<ProjectPage> {
     return lines.sublist(start, end > start + 120 ? start + 120 : end).join('\n');
   }
 
-  Future<void> install() => guard(() async {
-        final current = run;
-        if (current == null) return;
-        final base = '/repos/${widget.repo}/actions';
-        final data =
-            await widget.gh.call('$base/runs/${current['id']}/artifacts') as Map;
-        final list = (data['artifacts'] as List?) ?? const [];
-        if (list.isEmpty) {
-          throw FormatException(tr('لا يوجد ملف ناتج أو انتهت مدة حفظه',
-              'No output file, or it expired'));
-        }
-        final folder = await getTemporaryDirectory();
-        for (final a in list) {
-          final bytes =
-              await widget.gh.download('$base/artifacts/${a['id']}/zip', (p) {
-            if (mounted) {
-              setState(() {
-                status = tr('جارٍ التنزيل ${(p * 100).round()}%',
-                    'Downloading ${(p * 100).round()}%');
-                progress = p;
-              });
-            }
-          });
-          for (final f in ZipDecoder().decodeBytes(bytes)) {
-            if (!f.isFile || !f.name.endsWith('.apk')) continue;
-            final apk = File('${folder.path}/${f.name.split('/').last}');
-            await apk.writeAsBytes(f.content as List<int>);
-            final res = await OpenFilex.open(apk.path);
-            if (res.type != ResultType.done) {
-              throw FormatException(tr('تعذّر فتح المثبّت: ${res.message}',
-                  'Cannot open installer: ${res.message}'));
-            }
-            return;
-          }
-        }
-        throw FormatException(
-            tr('الناتج لا يحتوي على ملف APK', 'The output has no APK'));
-      });
+  void _toast(String message, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      backgroundColor: error ? const Color(0xFF3A1B20) : cardColor,
+    ));
+  }
 
-  Future<void> rerun() => guard(() async {
+  Future<void> install() async {
+    final current = run;
+    if (current == null || _installing) return;
+    setState(() {
+      _installing = true;
+      _download = null;
+    });
+    try {
+      final base = '/repos/${widget.repo}/actions';
+      final data =
+          await widget.gh.call('$base/runs/${current['id']}/artifacts') as Map;
+      final list = (data['artifacts'] as List?) ?? const [];
+      if (list.isEmpty) {
+        throw FormatException(tr('لا يوجد ملف ناتج أو انتهت مدة حفظه',
+            'No output file, or it expired'));
+      }
+      final folder = await getTemporaryDirectory();
+      for (final a in list) {
+        final bytes =
+            await widget.gh.download('$base/artifacts/${a['id']}/zip', (p) {
+          if (mounted) setState(() => _download = p);
+        });
+        final apkBytes = await compute(_apkFromZip, bytes);
+        if (apkBytes == null) continue;
+        final apk = File('${folder.path}/forge-${current['id']}.apk');
+        await apk.writeAsBytes(apkBytes);
+        final res = await OpenFilex.open(apk.path);
+        if (res.type != ResultType.done) {
+          throw FormatException(tr('تعذّر فتح المثبّت: ${res.message}',
+              'Cannot open installer: ${res.message}'));
+        }
+        return;
+      }
+      throw FormatException(
+          tr('الناتج لا يحتوي على ملف APK', 'The output has no APK'));
+    } catch (e) {
+      _toast(friendly(e), error: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _installing = false;
+          _download = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _action(String key, Future<void> Function() task,
+      {String? done}) async {
+    if (_busyAction != null) return;
+    setState(() => _busyAction = key);
+    try {
+      await task();
+      if (done != null) _toast(done);
+    } catch (e) {
+      _toast(friendly(e), error: true);
+    } finally {
+      if (mounted) setState(() => _busyAction = null);
+    }
+  }
+
+  Future<void> rerun() => _action('rerun', () async {
         final current = run;
         if (current == null) return;
         await widget.gh.call(
             '/repos/${widget.repo}/actions/runs/${current['id']}/rerun',
-            method: 'POST');
-        selected = null;
-        await Future<void>.delayed(const Duration(seconds: 3));
-        await poll();
-      });
+            method: 'POST',
+            timeout: const Duration(seconds: 25));
+        selectedRun = null;
+        _awaitingRun = true;
+        _dispatchedAt = DateTime.now();
+        _pollTicks = 0;
+        _scheduleNext();
+      }, done: tr('تم إرسال إعادة التشغيل', 'Rerun requested'));
 
-  Future<void> startBuild() => guard(() async {
+  Future<void> startBuild() => _action('start', () async {
         dynamic workflow = run?['workflow_id'];
         if (workflow == null) {
           final data = await widget.gh
@@ -308,21 +607,24 @@ class _ProjectPageState extends State<ProjectPage> {
         await widget.gh.call(
             '/repos/${widget.repo}/actions/workflows/$workflow/dispatches',
             method: 'POST',
-            body: {'ref': branch});
-        selected = null;
-        await Future<void>.delayed(const Duration(seconds: 5));
-        await poll();
-      });
+            body: {'ref': branch},
+            timeout: const Duration(seconds: 25));
+        _awaitingRun = true;
+        _dispatchedAt = DateTime.now();
+        _pollTicks = 0;
+        _scheduleNext();
+      }, done: tr('تم إرسال طلب البناء', 'Build requested'));
 
-  Future<void> cancelRun() => guard(() async {
+  Future<void> cancelRun() => _action('cancel', () async {
         final current = run;
         if (current == null) return;
         await widget.gh.call(
             '/repos/${widget.repo}/actions/runs/${current['id']}/cancel',
-            method: 'POST');
-        await Future<void>.delayed(const Duration(seconds: 2));
-        await poll();
-      });
+            method: 'POST',
+            timeout: const Duration(seconds: 25));
+        _pollTicks = 0;
+        _scheduleNext();
+      }, done: tr('تم إرسال طلب الإيقاف', 'Cancel requested'));
 
   Future<void> deleteRun() async {
     final yes = await showDialog<bool>(
@@ -340,21 +642,22 @@ class _ProjectPageState extends State<ProjectPage> {
               ],
             ));
     if (yes != true) return;
-    await guard(() async {
+    await _action('delete', () async {
       final current = run;
       if (current == null) return;
       await widget.gh.call(
           '/repos/${widget.repo}/actions/runs/${current['id']}',
-          method: 'DELETE');
+          method: 'DELETE',
+          timeout: const Duration(seconds: 25));
       if (!mounted) return;
       setState(() {
         run = null;
         steps = [];
-        log = null;
-        selected = null;
+        _log = null;
+        selectedRun = null;
       });
-      await poll();
-    });
+      unawaited(_poll(manual: true));
+    }, done: tr('تم حذف التشغيلة', 'Run deleted'));
   }
 
   Future<void> openGithub() async {
@@ -363,11 +666,11 @@ class _ProjectPageState extends State<ProjectPage> {
       final ok = await launchUrl(Uri.parse('$url'),
           mode: LaunchMode.externalApplication);
       if (!ok && mounted) {
-        setState(() => error = tr('تعذّر فتح الرابط', 'Could not open the link'));
+        _toast(tr('تعذّر فتح الرابط', 'Could not open the link'), error: true);
       }
     } catch (_) {
       if (mounted) {
-        setState(() => error = tr('تعذّر فتح الرابط', 'Could not open the link'));
+        _toast(tr('تعذّر فتح الرابط', 'Could not open the link'), error: true);
       }
     }
   }
@@ -390,16 +693,15 @@ class _ProjectPageState extends State<ProjectPage> {
               ],
             ));
     if (value == null) return;
-    await guard(() async {
+    await _action('visibility', () async {
       await widget.gh.call('/repos/${widget.repo}',
           method: 'PATCH', body: {'private': value});
       if (!mounted) return;
       setState(() => isPrivate = value);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(value
-              ? tr('المشروع الآن خاص', 'The project is now private')
-              : tr('المشروع الآن عام', 'The project is now public'))));
-    });
+    },
+        done: value
+            ? tr('المشروع الآن خاص', 'The project is now private')
+            : tr('المشروع الآن عام', 'The project is now public'));
   }
 
   // ---------- الملفات ----------
@@ -499,65 +801,67 @@ class _ProjectPageState extends State<ProjectPage> {
     }
   }
 
-  Future<void> showFile(_Node node) => guard(() async {
-        final text = await widget.gh.fileText(widget.repo, node.path);
-        if (!mounted) return;
-        await showModalBottomSheet<void>(
-          context: context,
-          isScrollControlled: true,
-          builder: (c) => DraggableScrollableSheet(
-            expand: false,
-            initialChildSize: 0.82,
-            minChildSize: 0.4,
-            maxChildSize: 0.95,
-            builder: (c, scroll) => Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(node.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textDirection: TextDirection.ltr,
-                            style: const TextStyle(
-                                fontSize: 15.5, fontWeight: FontWeight.w800)),
-                      ),
-                      Text('${node.size} ${tr('بايت', 'bytes')}',
+  Future<void> showFile(_Node node) async {
+    try {
+      final text = await widget.gh.fileText(widget.repo, node.path);
+      if (!mounted) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (c) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.82,
+          minChildSize: 0.4,
+          maxChildSize: 0.95,
+          builder: (c, scroll) => Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(node.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textDirection: TextDirection.ltr,
                           style: const TextStyle(
-                              color: mutedColor, fontSize: 12)),
-                      IconButton(
-                          onPressed: () => Navigator.pop(c),
-                          icon: const Icon(Icons.close, size: 20)),
-                    ],
-                  ),
+                              fontSize: 15.5, fontWeight: FontWeight.w800)),
+                    ),
+                    Text('${node.size} ${tr('بايت', 'bytes')}',
+                        style:
+                            const TextStyle(color: mutedColor, fontSize: 12)),
+                    IconButton(
+                        onPressed: () => Navigator.pop(c),
+                        icon: const Icon(Icons.close, size: 20)),
+                  ],
                 ),
-                const Divider(height: 1, color: hairline),
-                Expanded(
-                  child: SingleChildScrollView(
-                    controller: scroll,
-                    padding: const EdgeInsets.all(16),
-                    child: Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: SelectableText(
-                        text.isEmpty
-                            ? tr('لا يمكن عرض هذا الملف',
-                                'This file cannot be shown')
-                            : text,
-                        style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 12.5,
-                            height: 1.5),
-                      ),
+              ),
+              const Divider(height: 1, color: hairline),
+              Expanded(
+                child: SingleChildScrollView(
+                  controller: scroll,
+                  padding: const EdgeInsets.all(16),
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: SelectableText(
+                      text.isEmpty
+                          ? tr('لا يمكن عرض هذا الملف',
+                              'This file cannot be shown')
+                          : text,
+                      style: const TextStyle(
+                          fontFamily: 'monospace', fontSize: 12.5, height: 1.5),
                     ),
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-        );
-      });
+        ),
+      );
+    } catch (e) {
+      _toast(friendly(e), error: true);
+    }
+  }
 
   Future<void> deleteFile(_Node node) async {
     final yes = await showDialog<bool>(
@@ -576,10 +880,10 @@ class _ProjectPageState extends State<ProjectPage> {
               ],
             ));
     if (yes != true) return;
-    await guard(() async {
+    await _action('delete-file', () async {
       await widget.gh.deleteFile(widget.repo, node.path, node.sha);
       await loadFiles();
-    });
+    }, done: tr('تم حذف الملف', 'File deleted'));
   }
 
   Future<void> addFile() async {
@@ -623,10 +927,10 @@ class _ProjectPageState extends State<ProjectPage> {
     content.dispose();
     if (ok != true || fileNameText.isEmpty) return;
     final path = dir.isEmpty ? fileNameText : '$dir/$fileNameText';
-    await guard(() async {
+    await _action('add-file', () async {
       await widget.gh.putFile(widget.repo, path, contentText);
       await loadFiles();
-    });
+    }, done: tr('تمت إضافة الملف', 'File added'));
   }
 
   Future<void> uploadZip() async {
@@ -635,28 +939,33 @@ class _ProjectPageState extends State<ProjectPage> {
     if (picked == null) return;
     final bytes = picked.files.single.bytes;
     if (bytes == null) {
-      setState(() => error = tr('تعذّر قراءة الملف', 'Could not read the file'));
+      _toast(tr('تعذّر قراءة الملف', 'Could not read the file'), error: true);
       return;
     }
     final found = GitHub.unzip(bytes, patch: true);
     if (found.isEmpty) {
-      setState(() => error = tr('الملف فارغ', 'The ZIP is empty'));
+      _toast(tr('الملف فارغ', 'The ZIP is empty'), error: true);
       return;
     }
-    await guard(() async {
-      await widget.gh.push(name, isPrivate, found, (s, p) {
-        if (mounted) {
-          setState(() {
-            status = s;
-            progress = p;
-          });
-        }
-      }, patchRepo: widget.repo);
+    if (_zipping) return;
+    setState(() => _zipping = true);
+    try {
+      await widget.gh.push(name, isPrivate, found, (s, p) {}, patchRepo: widget.repo);
       if (!mounted) return;
-      setState(() => tab = 0);
-      await poll();
-      await loadFiles();
-    });
+      setState(() {
+        tab = 0;
+        _awaitingRun = true;
+        _dispatchedAt = DateTime.now();
+        _pollTicks = 0;
+      });
+      _scheduleNext();
+      unawaited(loadFiles());
+      _toast(tr('تم رفع الملفات وبدأ البناء', 'Files uploaded, build started'));
+    } catch (e) {
+      _toast(friendly(e), error: true);
+    } finally {
+      if (mounted) setState(() => _zipping = false);
+    }
   }
 
   // ---------- الواجهة ----------
@@ -674,7 +983,26 @@ class _ProjectPageState extends State<ProjectPage> {
               textDirection: TextDirection.ltr,
               child: Row(
                 children: [
-                  const SizedBox(width: 16),
+                  const SizedBox(width: 4),
+                  SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: _refreshing
+                        ? const Center(
+                            child: SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          )
+                        : IconButton(
+                            tooltip: tr('تحديث', 'Refresh'),
+                            onPressed: _refreshTab,
+                            icon: const Icon(Icons.refresh,
+                                size: 22, color: Color(0xFF9FB0CC)),
+                          ),
+                  ),
+                  const SizedBox(width: 4),
                   Expanded(
                     child: Text(name,
                         maxLines: 1,
@@ -693,6 +1021,16 @@ class _ProjectPageState extends State<ProjectPage> {
           ),
         ),
       );
+
+  Future<void> _refreshTab() async {
+    if (tab == 0) {
+      await _poll(manual: true);
+    } else {
+      if (mounted) setState(() => _refreshing = true);
+      await loadFiles();
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
 
   Widget stepIcon(dynamic step) {
     final conclusion = step['conclusion'];
@@ -717,106 +1055,208 @@ class _ProjectPageState extends State<ProjectPage> {
     return Icon(icon, color: color, size: 20);
   }
 
+  Widget _liveClock(DateTime started, Color color) =>
+      ValueListenableBuilder<DateTime>(
+        valueListenable: _clock,
+        builder: (_, now, __) {
+          var d = now.difference(started);
+          if (d.isNegative) d = Duration.zero;
+          return Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: deepColor,
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: borderColor),
+            ),
+            child: Text(
+              _clockText(d),
+              textDirection: TextDirection.ltr,
+              style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: color,
+                  fontFeatures: const [FontFeature.tabularFigures()]),
+            ),
+          );
+        },
+      );
+
+  Widget _pollErrorLine() => Container(
+        margin: const EdgeInsets.only(top: 12),
+        padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+        decoration: BoxDecoration(
+          color: const Color(0xFF2A1518),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFF7A2C33)),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.cloud_off, color: dangerColor, size: 18),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text('${_pollError ?? ''}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Color(0xFFFFB4B4), fontSize: 12.5)),
+            ),
+            TextButton(
+              onPressed: () => _poll(manual: true),
+              child: Text(tr('إعادة المحاولة', 'Retry'),
+                  style: const TextStyle(fontSize: 12.5)),
+            ),
+          ],
+        ),
+      );
+
+  Widget _noticeLine() => Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: Row(
+          children: [
+            const Icon(Icons.info_outline, color: mutedColor, size: 16),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text('${_notice ?? ''}',
+                  style: const TextStyle(color: mutedColor, fontSize: 12.5)),
+            ),
+          ],
+        ),
+      );
+
   Widget statusPanel() {
     final current = run;
-    final done = current?['status'] == 'completed';
-    final ok = current?['conclusion'] == 'success';
-    final color = current == null
-        ? mutedColor
-        : !done
-            ? accent
-            : ok
-                ? successColor
-                : dangerColor;
-    final label = current == null
-        ? tr('لا يوجد بناء بعد', 'No build yet')
-        : !done
-            ? tr('قيد التشغيل', 'Running')
-            : ok
-                ? tr('نجح', 'Succeeded')
-                : tr('فشل', 'Failed');
-    final started = current == null
-        ? null
-        : DateTime.tryParse(
-            '${current['run_started_at'] ?? current['created_at']}');
+    final stage = _stageOf(current);
+    final color = _stageColor(stage);
+    final started = _startedAt(current);
+    final live = stage == 'queued' || stage == 'building';
+    final done = _stepsDone;
+    final total = steps.length;
+    final running = _currentStep;
+    final loadingOnly = _loading && current == null;
+
     return Panel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              Icon(
-                  current == null
-                      ? Icons.hourglass_empty
-                      : !done
-                          ? Icons.autorenew
-                          : ok
-                              ? Icons.check_circle
-                              : Icons.error_outline,
-                  color: color,
-                  size: 26),
+              Icon(_stageIcon(stage), color: color, size: 26),
               const SizedBox(width: 8),
-              Text(label,
-                  style: TextStyle(
-                      color: color, fontSize: 20, fontWeight: FontWeight.w800)),
-              const Spacer(),
-              Container(
-                width: 46,
-                height: 46,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: deepColor,
-                  border: Border.all(color: borderColor),
-                ),
-                child: IconButton(
-                  padding: EdgeInsets.zero,
-                  iconSize: 20,
-                  onPressed: busy ? null : poll,
-                  icon: const Icon(Icons.refresh, color: accent),
-                ),
+              Expanded(
+                child: Text(_stageLabel(stage),
+                    style: TextStyle(
+                        color: color,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800)),
               ),
-              const Spacer(),
-              Text(started == null ? '' : rel(started),
-                  style: const TextStyle(color: mutedColor, fontSize: 13)),
+              if (live && started != null)
+                _liveClock(started, color)
+              else
+                Text(
+                    current == null
+                        ? ''
+                        : rel(DateTime.tryParse('${current['created_at']}') ??
+                            DateTime.now()),
+                    style: const TextStyle(color: mutedColor, fontSize: 13)),
             ],
           ),
-          if (current != null && !done) ...[
+          if (loadingOnly) ...[
             const SizedBox(height: 14),
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
               child: const LinearProgressIndicator(
-                  minHeight: 6, backgroundColor: bgColor),
+                  minHeight: 5, backgroundColor: bgColor),
+            ),
+          ],
+          if (live) ...[
+            const SizedBox(height: 14),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: LinearProgressIndicator(
+                value: total == 0 ? null : done / total,
+                minHeight: 6,
+                backgroundColor: bgColor,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              stage == 'queued'
+                  ? tr('في الانتظار منذ ${_spell(_duration(current))}',
+                      'Queued for ${_spell(_duration(current))}')
+                  : total == 0
+                      ? tr('جارٍ البناء…', 'Building…')
+                      : running != null
+                          ? tr(
+                              'الخطوة ${done + 1} من $total · ${running['name']}',
+                              'Step ${done + 1} of $total · ${running['name']}')
+                          : tr('$done من $total خطوة', '$done of $total steps'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: mutedColor, fontSize: 12.5),
             ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
-              onPressed: busy ? null : cancelRun,
-              icon: const Icon(Icons.stop_circle_outlined, size: 19),
+              onPressed: _busyAction == null ? cancelRun : null,
+              icon: const Icon(Icons.stop_circle_outlined, size: 18),
               label: Text(tr('إيقاف البناء', 'Stop build')),
               style: OutlinedButton.styleFrom(
                 foregroundColor: dangerColor,
                 side: const BorderSide(color: dangerColor),
+                minimumSize: const Size.fromHeight(46),
               ),
             ),
           ],
-          if (ok) ...[
-            const SizedBox(height: 14),
-            FilledButton.icon(
-              onPressed: busy ? null : install,
-              icon: const Icon(Icons.download, size: 20),
-              label: Text(tr('تنزيل وتثبيت التطبيق', 'Download and install app')),
-            ),
+          if (stage == 'success') ...[
+            const SizedBox(height: 10),
+            Text(
+                tr('اكتمل في ${_spell(_duration(current))}',
+                    'Finished in ${_spell(_duration(current))}'),
+                style: const TextStyle(color: mutedColor, fontSize: 12.5)),
+            const SizedBox(height: 12),
+            if (_installing) ...[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                    value: _download, minHeight: 6, backgroundColor: bgColor),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                  _download == null
+                      ? tr('جارٍ تجهيز الملف…', 'Preparing the file…')
+                      : tr('جارٍ التنزيل ${(_download! * 100).round()}%',
+                          'Downloading ${(_download! * 100).round()}%'),
+                  style: const TextStyle(color: mutedColor, fontSize: 12.5)),
+            ] else
+              FilledButton.icon(
+                onPressed: install,
+                icon: const Icon(Icons.download, size: 20),
+                label: Text(
+                    tr('تنزيل وتثبيت التطبيق', 'Download and install app')),
+              ),
           ],
-          if (done && !ok && current != null) ...[
-            const SizedBox(height: 14),
-            if (log == null)
-              OutlinedButton.icon(
-                onPressed: busy ? null : loadLog,
-                icon: const Icon(Icons.bug_report, size: 19),
-                label: Text(tr('عرض الخطأ', 'Show error')),
-              )
-            else
-              ...errorView(),
+          if (stage == 'failed' || stage == 'cancelled') ...[
+            const SizedBox(height: 10),
+            Text(
+                stage == 'failed'
+                    ? tr('فشل بعد ${_spell(_duration(current))}',
+                        'Failed after ${_spell(_duration(current))}')
+                    : tr('أُلغي بعد ${_spell(_duration(current))}',
+                        'Cancelled after ${_spell(_duration(current))}'),
+                style: const TextStyle(color: mutedColor, fontSize: 12.5)),
+            if (stage == 'failed') ...[
+              const SizedBox(height: 12),
+              if (_log == null)
+                OutlinedButton.icon(
+                  onPressed: _loadLog,
+                  icon: const Icon(Icons.bug_report, size: 18),
+                  label: Text(tr('عرض الخطأ', 'Show error')),
+                )
+              else
+                ...errorView(),
+            ],
           ],
+          if (_pollError != null) _pollErrorLine(),
+          if (_notice != null) _noticeLine(),
         ],
       ),
     );
@@ -824,7 +1264,7 @@ class _ProjectPageState extends State<ProjectPage> {
 
   List<Widget> errorView() {
     final failed = steps.where((s) => s['conclusion'] == 'failure').toList();
-    final text = fullLog ? (log ?? '') : excerpt;
+    final text = _fullLog ? (_log ?? '') : _excerpt;
     final lines = text.split('\n');
     return [
       if (failed.isNotEmpty)
@@ -847,7 +1287,7 @@ class _ProjectPageState extends State<ProjectPage> {
           textDirection: TextDirection.ltr,
           child: SelectionArea(
             child: ListView.builder(
-              key: ValueKey(fullLog),
+              key: ValueKey(_fullLog),
               itemCount: lines.length,
               itemBuilder: (_, i) => Text(lines[i],
                   style: const TextStyle(
@@ -869,8 +1309,7 @@ class _ProjectPageState extends State<ProjectPage> {
                     : text;
                 await Clipboard.setData(ClipboardData(text: copy));
                 if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    content: Text(tr('تم نسخ الخطأ', 'Error copied'))));
+                _toast(tr('تم نسخ الخطأ', 'Error copied'));
               },
               icon: const Icon(Icons.copy, size: 18),
               label: Text(tr('نسخ الخطأ', 'Copy error')),
@@ -881,9 +1320,9 @@ class _ProjectPageState extends State<ProjectPage> {
           const SizedBox(width: 8),
           Expanded(
             child: OutlinedButton.icon(
-              onPressed: () => setState(() => fullLog = !fullLog),
+              onPressed: () => setState(() => _fullLog = !_fullLog),
               icon: const Icon(Icons.article_outlined, size: 18),
-              label: Text(fullLog
+              label: Text(_fullLog
                   ? tr('الخطأ فقط', 'Error only')
                   : tr('اللوج كاملًا', 'Full log')),
               style: OutlinedButton.styleFrom(
@@ -920,17 +1359,23 @@ class _ProjectPageState extends State<ProjectPage> {
       );
 
   Widget actionButton(IconData icon, String label, VoidCallback? onTap,
-          {Color color = accent}) =>
+          {Color color = accent, String? key}) =>
       OutlinedButton.icon(
         onPressed: onTap,
-        icon: Icon(icon, size: 18),
+        icon: _busyAction == key
+            ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2))
+            : Icon(icon, size: 18),
         label: Text(label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 13.5)),
         style: OutlinedButton.styleFrom(
-          foregroundColor: color,
-          side: BorderSide(color: color),
+          foregroundColor: onTap == null ? const Color(0xFF5A6A85) : color,
+          disabledForegroundColor: const Color(0xFF5A6A85),
+          side: BorderSide(color: onTap == null ? borderColor : color),
           minimumSize: const Size.fromHeight(50),
           padding: const EdgeInsets.symmetric(horizontal: 6),
         ),
@@ -938,7 +1383,8 @@ class _ProjectPageState extends State<ProjectPage> {
 
   Widget actionsPanel() {
     final current = run;
-    final canAct = current != null && !busy;
+    final idle = _busyAction != null;
+    final canAct = current != null && !idle;
     return Panel(
       title: tr('الإجراءات', 'Actions'),
       child: Column(
@@ -948,20 +1394,22 @@ class _ProjectPageState extends State<ProjectPage> {
             children: [
               Expanded(
                 child: actionButton(Icons.replay, tr('إعادة التشغيل', 'Rerun'),
-                    canAct ? rerun : null),
+                    canAct ? rerun : null,
+                    key: 'rerun'),
               ),
               const SizedBox(width: 10),
               Expanded(
                 child: actionButton(
                     Icons.play_arrow, tr('ابدأ بناء', 'Start build'),
-                    busy ? null : startBuild),
+                    idle ? null : startBuild,
+                    key: 'start'),
               ),
             ],
           ),
           const SizedBox(height: 10),
           actionButton(Icons.delete_outline, tr('حذف التشغيلة', 'Delete run'),
               canAct ? deleteRun : null,
-              color: dangerColor),
+              color: dangerColor, key: 'delete'),
           const SizedBox(height: 10),
           actionButton(Icons.open_in_new, tr('فتح في GitHub', 'Open in GitHub'),
               openGithub,
@@ -969,7 +1417,7 @@ class _ProjectPageState extends State<ProjectPage> {
           const SizedBox(height: 10),
           actionButton(
               Icons.lock_outline, tr('خصوصية المشروع', 'Project visibility'),
-              busy ? null : visibility,
+              idle ? null : visibility,
               color: const Color(0xFF9FB0CC)),
         ],
       ),
@@ -977,13 +1425,8 @@ class _ProjectPageState extends State<ProjectPage> {
   }
 
   Widget historyRow(Map item) {
-    final done = item['status'] == 'completed';
-    final ok = item['conclusion'] == 'success';
-    final color = !done
-        ? accent
-        : ok
-            ? successColor
-            : dangerColor;
+    final stage = _stageOf(item);
+    final color = _stageColor(stage);
     final id = '${item['id']}';
     final short = id.length > 7 ? id.substring(0, 7) : id;
     final created = DateTime.tryParse('${item['created_at']}');
@@ -995,8 +1438,14 @@ class _ProjectPageState extends State<ProjectPage> {
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
           onTap: () {
-            setState(() => selected = item['id'] as int?);
-            poll();
+            setState(() {
+              selectedRun = item['id'] as int?;
+              run = item;
+              steps = const [];
+              _log = null;
+            });
+            _pollTicks = 0;
+            unawaited(_poll(manual: true));
           },
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
@@ -1008,14 +1457,7 @@ class _ProjectPageState extends State<ProjectPage> {
             ),
             child: Row(
               children: [
-                Icon(
-                    !done
-                        ? Icons.autorenew
-                        : ok
-                            ? Icons.check_circle
-                            : Icons.error_outline,
-                    color: color,
-                    size: 22),
+                Icon(_stageIcon(stage), color: color, size: 22),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -1030,12 +1472,7 @@ class _ProjectPageState extends State<ProjectPage> {
                           const Text(' • ',
                               style:
                                   TextStyle(color: mutedColor, fontSize: 13)),
-                          Text(
-                              !done
-                                  ? tr('قيد التشغيل', 'Running')
-                                  : ok
-                                      ? tr('نجح', 'Succeeded')
-                                      : tr('فشل', 'Failed'),
+                          Text(_stageLabel(stage),
                               style: TextStyle(
                                   color: color,
                                   fontSize: 13.5,
@@ -1070,19 +1507,11 @@ class _ProjectPageState extends State<ProjectPage> {
       );
 
   Widget buildTab() => RefreshIndicator(
-        onRefresh: poll,
+        onRefresh: () => _poll(manual: true),
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 30),
           children: [
-            if (busy)
-              ProgressPanel(
-                text: progress == null
-                    ? (status ?? tr('جارٍ العمل…', 'Working…'))
-                    : '${status ?? ''}  ${(progress! * 100).round()}%',
-                progress: progress,
-              ),
-            if (error != null) ErrorBanner(message: error!),
             statusPanel(),
             if (steps.isNotEmpty) stepsPanel(),
             actionsPanel(),
@@ -1233,19 +1662,17 @@ class _ProjectPageState extends State<ProjectPage> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(14, 12, 14, 30),
         children: [
-          if (busy && tab == 1)
+          if (_zipping)
             ProgressPanel(
-              text: progress == null
-                  ? (status ?? tr('جارٍ العمل…', 'Working…'))
-                  : '${status ?? ''}  ${(progress! * 100).round()}%',
-              progress: progress,
+              text: tr('جارٍ رفع الملفات…', 'Uploading files…'),
+              progress: null,
             ),
-          if (error != null) ErrorBanner(message: error!),
+          if (filesError.isNotEmpty) ErrorBanner(message: filesError),
           Row(
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: busy ? null : addFile,
+                  onPressed: _zipping ? null : addFile,
                   icon: const Icon(Icons.add, size: 20),
                   label: Text(tr('إضافة', 'Add')),
                 ),
@@ -1253,7 +1680,7 @@ class _ProjectPageState extends State<ProjectPage> {
               const SizedBox(width: 12),
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: busy ? null : uploadZip,
+                  onPressed: _zipping ? null : uploadZip,
                   icon: const Icon(Icons.upload_file, size: 19),
                   label: Text(tr('رفع ZIP', 'Upload ZIP')),
                   style: OutlinedButton.styleFrom(
@@ -1265,21 +1692,10 @@ class _ProjectPageState extends State<ProjectPage> {
             ],
           ),
           const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: SearchBox(
-                  hint: tr('ابحث عن ملف أو مجلد...', 'Search files or folders...'),
-                  controller: fileSearch,
-                  onChanged: (v) => setState(() => fileQuery = v),
-                ),
-              ),
-              const SizedBox(width: 10),
-              IconButton(
-                onPressed: filesLoading ? null : loadFiles,
-                icon: const Icon(Icons.refresh, color: accent),
-              ),
-            ],
+          SearchBox(
+            hint: tr('ابحث عن ملف أو مجلد...', 'Search files or folders...'),
+            controller: fileSearch,
+            onChanged: (v) => setState(() => fileQuery = v),
           ),
           const SizedBox(height: 12),
           breadcrumb(),
@@ -1289,8 +1705,6 @@ class _ProjectPageState extends State<ProjectPage> {
               padding: EdgeInsets.only(top: 50),
               child: Center(child: CircularProgressIndicator()),
             )
-          else if (filesError.isNotEmpty)
-            ErrorBanner(message: filesError)
           else if (items.isEmpty)
             EmptyHint(
                 icon: Icons.folder_open_outlined,

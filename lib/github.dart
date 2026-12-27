@@ -26,12 +26,15 @@ class GitHub {
         'Accept': 'application/vnd.github+json',
       };
 
-  Future<dynamic> call(String path, {String method = 'GET', Object? body}) async {
+  Future<dynamic> call(String path,
+      {String method = 'GET',
+      Object? body,
+      Duration timeout = const Duration(seconds: 90)}) async {
     final req = http.Request(method, Uri.parse('https://api.github.com$path'))
       ..headers.addAll(_headers);
     if (body != null) req.body = jsonEncode(body);
-    final res = await http.Response.fromStream(
-        await req.send().timeout(Duration(seconds: 90)));
+    final res =
+        await http.Response.fromStream(await req.send().timeout(timeout));
     final data = res.body.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
     if (res.statusCode >= 300) {
       throw ApiError(res.statusCode, data is Map ? '${data['message']}' : '');
@@ -47,8 +50,10 @@ class GitHub {
   Future<Map> repoInfo(String full) async => (await call('/repos/$full')) as Map;
 
   /// شجرة المستودع كاملة (ملفات فقط) من الفرع.
-  Future<List> tree(String full, String branch) async {
-    final data = await call('/repos/$full/git/trees/$branch?recursive=1') as Map;
+  Future<List> tree(String full, String branch,
+      {Duration timeout = const Duration(seconds: 25)}) async {
+    final data = await call('/repos/$full/git/trees/$branch?recursive=1',
+        timeout: timeout) as Map;
     return (data['tree'] as List?) ?? [];
   }
 
@@ -77,14 +82,18 @@ class GitHub {
           method: 'DELETE', body: {'message': 'Delete $path', 'sha': sha});
 
   /// تشغيلات الـ workflow.
-  Future<List> runs(String full, {int limit = 10}) async {
-    final data = await call('/repos/$full/actions/runs?per_page=$limit') as Map;
+  Future<List> runs(String full,
+      {int limit = 10, Duration timeout = const Duration(seconds: 20)}) async {
+    final data = await call('/repos/$full/actions/runs?per_page=$limit',
+        timeout: timeout) as Map;
     return (data['workflow_runs'] as List?) ?? [];
   }
 
   /// خطوات تشغيل واحد.
-  Future<List> steps(String full, Object runId) async {
-    final data = await call('/repos/$full/actions/runs/$runId/jobs') as Map;
+  Future<List> steps(String full, Object runId,
+      {Duration timeout = const Duration(seconds: 20)}) async {
+    final data = await call('/repos/$full/actions/runs/$runId/jobs',
+        timeout: timeout) as Map;
     final jobs = (data['jobs'] as List?) ?? const [];
     return [
       for (final j in jobs) ...((j['steps'] as List?) ?? const []),
